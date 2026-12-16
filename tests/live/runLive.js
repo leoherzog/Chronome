@@ -25,6 +25,7 @@ Gio._promisify(EDataServer.SourceRegistry, 'new', 'new_finish');
 Gio._promisify(EDataServer.SourceRegistry.prototype, 'commit_source', 'commit_source_finish');
 Gio._promisify(EDataServer.Source.prototype, 'remove', 'remove_finish');
 Gio._promisify(Gio.Subprocess.prototype, 'wait_async', 'wait_finish');
+Gio._promisify(Gio.DBusConnection.prototype, 'call', 'call_finish');
 
 const MAIN_UID = 'chronome-live-main';
 const SECOND_UID = 'chronome-live-second';
@@ -314,6 +315,10 @@ async function main() {
 
         const ping = await service.proxy.PingAsync();
         await service.proxy.RefreshAsync();
+        // A plain Properties.Get, so the check does not depend on the proxy's cache.
+        const [refreshing] = (await Gio.DBus.session.call(DBUS_NAME, DBUS_PATH, 'org.freedesktop.DBus.Properties', 'Get',
+            new GLib.Variant('(ss)', [DBUS_NAME, 'Refreshing']), new GLib.VariantType('(v)'),
+            Gio.DBusCallFlags.NONE, -1, null)).recursiveUnpack();
 
         const [lateUid] = await main.client.create_object(
             ICalGLib.Component.new_from_string(buildLateEvent()), ECal.OperationFlags.NONE, null);
@@ -339,6 +344,9 @@ async function main() {
         describe('Live: service behaviour', () => {
             it('answers Ping and accepts Refresh on calendars that cannot refresh', () => {
                 expect(ping[0]).toBe(true);
+            });
+            it('reports Refreshing as false, because the local backend never syncs', () => {
+                expect(refreshing).toBe(false);
             });
             it('picks up an event added while running, with its link', () => {
                 expect(afterAdd?.events.find(event => event.title === 'Added Later')?.videoLink).toBe(MEET_LINK);

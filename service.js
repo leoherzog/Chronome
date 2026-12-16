@@ -45,6 +45,7 @@ const CONSTANTS = {
     DEBOUNCE_MS: 500,
     CLIENT_CONNECT_TIMEOUT_SEC: 10,
     SYNC_DELAY_MS: 50,
+    SYNC_STALE_SEC: 60,
 };
 
 // There is no Extension object in this process, so the schema has to be located
@@ -92,6 +93,9 @@ class ChronomeService {
         this._cacheDate = null;
         this._clientViews = new Map();
         this._sourceFailures = new Set();
+        // Source uid → the timeout that stops waiting for the end of that source's sync. See _onViewProgress().
+        this._syncingSources = new Map();
+        this._refreshing = false;
 
         this._refreshInProgress = false;
         this._pendingRefresh = false;
@@ -198,6 +202,10 @@ class ChronomeService {
             GLib.Source.remove(id);
         this._sourceIds.clear();
 
+        for (const id of this._syncingSources.values())
+            GLib.Source.remove(id);
+        this._syncingSources.clear();
+
         for (const id of this._settingsSignals)
             this._settings.disconnect(id);
 
@@ -264,6 +272,9 @@ class ChronomeService {
         this._calendarColors.delete(sourceUid);
         this._backendNames.delete(sourceUid);
         this._rescheduledCache.delete(sourceUid);
+
+        this._clearSyncing(sourceUid);
+        this._updateRefreshing();
     }
 
     _getSourceMetadata(sourceUid) {
@@ -306,9 +317,21 @@ class ChronomeService {
         return true;
     }
 
+    get Refreshing() {
+        return this._refreshing;
+    }
+
     _emitEventsChanged(json) {
         if (!this._exportedObject) return;
         this._exportedObject.emit_signal('EventsChanged', new GLib.Variant('(s)', [json]));
+    }
+
+    _updateRefreshing() {
+        const refreshing = this._syncingSources.size > 0;
+        if (refreshing === this._refreshing) return;
+        this._refreshing = refreshing;
+        if (this._exportedObject)
+            this._exportedObject.emit_property_changed('Refreshing', new GLib.Variant('b', refreshing));
     }
 
     // --- Timers ---
@@ -555,6 +578,7 @@ class ChronomeService {
                 {id: view.connect('objects-added', boundHandler), obj: view},
                 {id: view.connect('objects-modified', boundHandler), obj: view},
                 {id: view.connect('objects-removed', boundHandler), obj: view},
+                {id: view.connect('progress', (_view, _percent, message) => this._onViewProgress(sourceUid, message)), obj: view},
             ];
             view.start();
             this._clientViews.set(sourceUid, {view, signals});
@@ -592,6 +616,30 @@ class ChronomeService {
         if (sourceUid)
             this._rescheduledCache.delete(sourceUid);
         this._debouncedRefresh();
+    }
+
+    // A remote backend sends its completed views a progress message when a sync starts and an empty one when it
+    // ends. The text is translated, so only its presence counts. A busy server's retry notices also arrive here,
+    // from any operation and with no empty message after them, so a source that stays quiet for SYNC_STALE_SEC
+    // counts as idle again rather than holding the menu's Refresh row disabled.
+    _onViewProgress(sourceUid, message) {
+        this._clearSyncing(sourceUid);
+        if (message) {
+            const id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, CONSTANTS.SYNC_STALE_SEC, () => {
+                this._syncingSources.delete(sourceUid);
+                this._updateRefreshing();
+                return GLib.SOURCE_REMOVE;
+            });
+            this._syncingSources.set(sourceUid, id);
+        }
+        this._updateRefreshing();
+    }
+
+    _clearSyncing(sourceUid) {
+        const id = this._syncingSources.get(sourceUid);
+        if (!id) return;
+        GLib.Source.remove(id);
+        this._syncingSources.delete(sourceUid);
     }
 }
 

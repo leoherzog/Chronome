@@ -18,6 +18,7 @@ const CONSTANTS = {
     OPACITY_DIMMED: 178,
     OPACITY_TENTATIVE: 204,
     DBUS_CALL_TIMEOUT_MS: 5000,
+    REFRESH_SPIN_MS: 1000,
 };
 
 export const ChronomeIndicator = GObject.registerClass({
@@ -50,11 +51,15 @@ export const ChronomeIndicator = GObject.registerClass({
         this._displayTimeout = null;
         this._nextMeeting = null;
         this._events = [];
+        this._refreshItem = null;
+        this._refreshIcon = null;
 
         this._updateIcon();
 
         this._proxySignalId = this._proxy.connectSignal('EventsChanged',
             (_proxy, _sender, [json]) => this._onEventsChanged(json));
+        // Also fires when the service exits, which drops the cached value.
+        this._proxyPropertiesId = this._proxy.connect('g-properties-changed', () => this._syncRefreshItem());
 
         this._settingsSignals = [];
 
@@ -177,6 +182,35 @@ export const ChronomeIndicator = GObject.registerClass({
         this._proxy.call('Refresh', null, Gio.DBusCallFlags.NONE, CONSTANTS.DBUS_CALL_TIMEOUT_MS, null, null);
     }
 
+    // Updated in place rather than by a rebuild, so the row follows a sync while the menu is open.
+    _syncRefreshItem() {
+        if (!this._refreshItem)
+            return;
+
+        const value = this._proxy.get_cached_property('Refreshing');
+        const refreshing = value ? value.get_boolean() : false;
+
+        this._refreshItem.label.text = refreshing ? _('Refreshing…') : _('Refresh');
+        this._refreshItem.setSensitive(!refreshing);
+        this._refreshIcon.visible = refreshing;
+    }
+
+    // Clutter skips a transition on an actor that is not mapped, and the menu is rebuilt before it is shown, so the
+    // spin follows the icon's mapped state: it starts when the icon appears in an open menu and stops when it leaves.
+    // ease() also skips it when the user has turned animations off, which leaves the icon still.
+    _spinRefreshIcon(icon) {
+        icon.remove_all_transitions();
+        icon.rotation_angle_z = 0;
+        if (!icon.mapped)
+            return;
+        icon.ease({
+            rotation_angle_z: 360,
+            duration: CONSTANTS.REFRESH_SPIN_MS,
+            mode: Clutter.AnimationMode.LINEAR,
+            repeatCount: -1,
+        });
+    }
+
     _updatePanelLabel(nextMeeting) {
         if (!nextMeeting) {
             this._label.hide();
@@ -261,6 +295,8 @@ export const ChronomeIndicator = GObject.registerClass({
 
     _updateMenu() {
         this.menu.removeAll();
+        this._refreshItem = null;
+        this._refreshIcon = null;
 
         if (this._events.length === 0) {
             this._addNoEventsItem();
@@ -400,9 +436,14 @@ export const ChronomeIndicator = GObject.registerClass({
             label.width = timeWidth;
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        const refreshItem = new PopupMenu.PopupMenuItem(_('Refresh'));
-        refreshItem.connect('activate', () => this._refreshEvents());
-        this.menu.addMenuItem(refreshItem);
+        this._refreshItem = new PopupMenu.PopupMenuItem(_('Refresh'));
+        this._refreshItem.connect('activate', () => this._refreshEvents());
+        this._refreshIcon = new St.Icon({icon_name: 'view-refresh-symbolic', style_class: 'popup-menu-icon'});
+        this._refreshIcon.set_pivot_point(0.5, 0.5);
+        this._refreshIcon.connect('notify::mapped', icon => this._spinRefreshIcon(icon));
+        this._refreshItem.insert_child_below(this._refreshIcon, this._refreshItem.label);
+        this.menu.addMenuItem(this._refreshItem);
+        this._syncRefreshItem();
 
         const settingsItem = new PopupMenu.PopupMenuItem(_('Settings'));
         settingsItem.connect('activate', () => this._extension.openPreferences());
@@ -417,11 +458,15 @@ export const ChronomeIndicator = GObject.registerClass({
 
         this._proxy.disconnectSignal(this._proxySignalId);
         this._proxySignalId = null;
+        this._proxy.disconnect(this._proxyPropertiesId);
+        this._proxyPropertiesId = null;
 
         for (const id of this._settingsSignals)
             this._settings.disconnect(id);
         this._settingsSignals = null;
 
+        this._refreshItem = null;
+        this._refreshIcon = null;
         this._proxy = null;
         this._settings = null;
         this._extension = null;

@@ -209,7 +209,10 @@ lib/  (process-neutral modules)
 **D-Bus Interface** (`tech.herzog.Chronome1` on session bus):
 - **Methods**: `GetEvents() → s` (JSON), `Refresh()`, `Ping() → b`
 - **Signals**: `EventsChanged(s)` (JSON payload)
+- **Properties**: `Refreshing` (b, read-only) - True while any remote calendar is syncing with its server (see "Sync State")
 - **Object path**: `/tech/herzog/Chronome`
+
+`extension.js` creates its proxy without `DO_NOT_LOAD_PROPERTIES`, so the proxy fetches `Refreshing` when the service takes the bus name and drops the cached value, with a `g-properties-changed` emission, when the service exits.
 
 **Data format** (JSON over D-Bus):
 - `nextMeeting`: `{ startMs, endMs, title, hasVideoLink }` or `null`
@@ -248,7 +251,8 @@ The extension computes locally (needs fresh `Date.now()`): `isPast`, `isCurrent`
   - GSettings monitoring for data-affecting settings
   - Per-source metadata in `_accountEmails`, `_calendarColors` and `_backendNames`, filled in `_connectClientAsync` and read through `_getSourceMetadata(uid)`, which returns `{accountEmail, calendarColor, backendName}` with `null` for anything unknown
   - Setting each new client's default timezone to the system zone (see "Default Timezone and Query Range")
-  - Per-source teardown through `_dropSource(uid)`, which stops the client view via `_stopView(view)` and drops the client, its metadata maps and its rescheduled cache
+  - Per-source teardown through `_dropSource(uid)`, which stops the client view via `_stopView(view)` and drops the client, its metadata maps, its rescheduled cache and its sync state
+  - The `Refreshing` D-Bus property, from the `progress` signal of each client view (see "Sync State")
 
 - **service/**: Modules loaded only by the service process:
   - `eventProperties.js` - Wrapping `ICalGLib.Component` into plain event wrappers, component property readers, RSVP status, all-day detection, video link detection
@@ -272,6 +276,7 @@ The extension computes locally (needs fresh `Date.now()`): `isPast`, `isCurrent`
 - `DEBOUNCE_MS: 500` - Debounce delay for calendar change signals
 - `CLIENT_CONNECT_TIMEOUT_SEC: 10` - Timeout for EDS client connections
 - `SYNC_DELAY_MS: 50` - Delay between calendar sync requests
+- `SYNC_STALE_SEC: 60` - How long a source may report progress without an end before it counts as idle again
 
 **service/eventQuery.js:**
 - `QUERY_RANGE_PAD_SEC: 86400` - Padding on each side of the instance query range
@@ -285,6 +290,7 @@ The extension computes locally (needs fresh `Date.now()`): `isPast`, `isCurrent`
 - `OPACITY_DIMMED: 178` (~70%) - Opacity for past/declined events
 - `OPACITY_TENTATIVE: 204` (~80%) - Opacity for tentative events
 - `DBUS_CALL_TIMEOUT_MS: 5000` - Timeout for the `GetEvents` and `Refresh` calls
+- `REFRESH_SPIN_MS: 1000` - One turn of the Refreshing row's icon
 
 ### Key Technical Details
 
@@ -387,6 +393,7 @@ Loaded only by the GNOME Shell process. These may import `St`, `Clutter`, `Panel
 
 ### `indicator.js`
 - `ChronomeIndicator` - `PanelMenu.Button` subclass owning the panel label, icon, dropdown menu, the one-second countdown timer, and its own settings signal connections. All of it is torn down in `destroy()`.
+- The Refresh row reads `Refreshing` from the proxy's property cache. While it is true the row reads "Refreshing…", is insensitive and shows a spinning `view-refresh-symbolic` before the label. `_syncRefreshItem()` updates the row in place on `g-properties-changed`, because the menu is not rebuilt while open. Clutter skips a transition on an unmapped actor, and the row is built before the menu is shown, so the spin starts and stops on the icon's `notify::mapped`. The panel label and icon never show the sync state.
 - Each event row is a `PopupBaseMenuItem` holding the color bar, time label, status icon, video icon and title as direct children, so the theme's row spacing applies. `_updateMenu()` then gives every time label the widest one's width. It calls `ensure_style()` first, because on Shell 51 the rebuild runs before the menu is shown and an unstyled label measures in the wrong font. The current row's accessible name includes "In progress".
 
 ## Service Modules (`service/`)
@@ -517,7 +524,7 @@ Chronome is submitted to extensions.gnome.org, so edits must stay inside the [re
    }
    ```
 
-`_syncCalendars()` calls `client.check_refresh_supported()` before that block and skips a client that returns false. The check reads a capability list the client has already cached, so it costs no D-Bus call, and it sits before the `SYNC_DELAY_MS` wait so an unsupported source adds no delay. The file backend does not advertise the capability; CalDAV, Google, EWS and Microsoft 365 do. The `NOT_SUPPORTED` filter stays for a backend that advertises it and still refuses.
+On a remote backend `client.refresh()` resolves once the sync is queued, not when it ends, so its promise says nothing about sync state. `_syncCalendars()` calls `client.check_refresh_supported()` before that block and skips a client that returns false. The check reads a capability list the client has already cached, so it costs no D-Bus call, and it sits before the `SYNC_DELAY_MS` wait so an unsupported source adds no delay. The file backend does not advertise the capability; CalDAV, Google, EWS and Microsoft 365 do. The `NOT_SUPPORTED` filter stays for a backend that advertises it and still refuses.
 
 `ChronomeIndicator` uses no lifecycle flag and tears down in `destroy()`. Do not copy the service's cancellable pattern into `ui/` or `extension.js`.
 
@@ -613,6 +620,19 @@ The service also computes:
 - All-day events via `dtStart.is_date()` check
 - Video conference URLs from the conference properties, then LOCATION, then DESCRIPTION
 - Next meeting selection (exported in `nextMeeting` field)
+
+### Sync State
+
+Every remote backend (CalDAV, Google, webcal, EWS, Microsoft 365) derives from `ECalMetaBackend`, whose refresh sends each completed view a `progress` signal with a message when the sync starts and an empty message when it ends. This has been in EDS since 3.34. `_onViewProgress()` keeps the sources that have reported a message without an end in `_syncingSources`, and `Refreshing` is true while that map is non-empty. The message is translated, so only an empty or non-empty message counts, never its text.
+
+- The local file backend never sends progress, so a local-only setup never reports `Refreshing`.
+- EDS's own periodic syncs and syncs started by GNOME Calendar or Evolution report too, because every client of a calendar shares its backend.
+- A sync that starts before the service's view exists is missed, because a view only hears progress sent after it starts.
+- Power Saver mode and a metered network make the backend skip its sync, and it sends no start message.
+- The backends also forward "server is busy, waiting to retry" notices as progress, from any operation, with no empty message after them. Each message re-arms a `SYNC_STALE_SEC` timeout per source, after which the source counts as idle, so such a notice cannot hold the menu's Refresh row disabled. A real sync that runs longer than that turns the row back to Refresh early, and clicking it then is harmless, because the backend ignores a refresh request while it is already syncing.
+- `_dropSource()` clears the source's entry, and `_shutdown()` removes the timeouts.
+
+The live suite only covers the property's export: the local backend it runs never syncs.
 
 ### Default Timezone and Query Range
 

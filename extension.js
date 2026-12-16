@@ -32,7 +32,8 @@ export default class ChronomeExtension extends Extension {
         this._proxyCancellable = new Gio.Cancellable();
         Gio.DBusProxy.new_for_bus(
             Gio.BusType.SESSION,
-            Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES | Gio.DBusProxyFlags.DO_NOT_AUTO_START,
+            // Properties stay loaded: the proxy fetches them when the service appears and drops them when it exits.
+            Gio.DBusProxyFlags.DO_NOT_AUTO_START,
             Gio.DBusNodeInfo.new_for_xml(DBUS_IFACE_XML).interfaces[0],
             DBUS_NAME,
             DBUS_PATH,
